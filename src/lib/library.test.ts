@@ -440,6 +440,97 @@ describe("Library", () => {
         expect(stored.cards.has(`${destFolder}/same`)).toBe(false);
     });
 
+    it("doesn't move onto a card with the same id that arrives during the collision check", async () => {
+        const source = await library.save({
+            "@id": "same",
+            frontText: "from-source",
+            backText: "from-source",
+            group: "Source",
+        });
+        await library.save({ frontText: "kept", backText: "kept", group: "Target" });
+        const dest = await library.save({
+            "@id": "same",
+            frontText: "from-dest",
+            backText: "from-dest",
+            group: "Target",
+        });
+        const destFolder = library.cardKey(dest).slice(0, library.cardKey(dest).indexOf("/"));
+        const sourceFolder = library.cardKey(source).slice(0, library.cardKey(source).indexOf("/"));
+        const destBody = {
+            "@id": "same",
+            "@type": "flashcard",
+            frontText: "from-dest",
+            backText: "from-dest",
+            group: destFolder,
+        };
+        // The destination folder lists the colliding card; its body is still on the way.
+        await (rs.local as unknown as { setNodes(n: Record<string, unknown>): Promise<void> }).setNodes({
+            [`/flashcards/${destFolder}/same`]: {
+                path: `/flashcards/${destFolder}/same`,
+                common: {},
+                remote: { revision: "pending" },
+            },
+        });
+        const reopened = new Library(rs);
+        await reopened.load();
+        expect(reopened.find("Target", "same")).toBeUndefined();
+
+        const local = rs.local as unknown as { getNodes(paths: string[]): Promise<Record<string, unknown>> };
+        const original = local.getNodes.bind(local);
+        let released = false;
+        local.getNodes = async (paths: string[]) => {
+            const nodes = await original(paths);
+            if (!released && paths.includes(`/flashcards/${destFolder}/`)) {
+                released = true;
+                // The body arrives, and sync reports it, while the destination listing is being read.
+                await (rs.local as unknown as { setNodes(n: Record<string, unknown>): Promise<void> }).setNodes({
+                    [`/flashcards/${destFolder}/same`]: {
+                        path: `/flashcards/${destFolder}/same`,
+                        common: {
+                            revision: "arrived",
+                            timestamp: 1,
+                            contentType: "application/json",
+                            body: JSON.stringify(destBody),
+                        },
+                    },
+                });
+                (rs as unknown as { _emit(n: string): void })._emit("sync-started");
+                (rs as unknown as { _dispatchEvent(n: string, e: unknown): void })._dispatchEvent("change", {
+                    origin: "remote",
+                    path: `/flashcards/${destFolder}/same`,
+                    newValue: destBody,
+                });
+            }
+            return nodes;
+        };
+
+        await expect(reopened.moveCards(reopened.cardsIn("Source"), "Target")).rejects.toThrow(/same id/);
+        expect(reopened.cardsIn("Source").map((c) => c.frontText)).toEqual(["from-source"]);
+        const stored = await readCards(rs);
+        expect(stored.cards.get(`${sourceFolder}/same`)?.frontText).toBe("from-source");
+        expect(stored.cards.get(`${destFolder}/same`)?.frontText).toBe("from-dest");
+    });
+
+    it("stops before overwriting an id listed while the first card was moving", async () => {
+        const first = await library.save({ frontText: "one", backText: "1", group: "Source" });
+        const second = await library.save({ "@id": "two", frontText: "two", backText: "2", group: "Source" });
+        const kept = await library.save({ frontText: "zero", backText: "0", group: "Target" });
+        const [folder] = library.cardKey(kept).split("/");
+        const store = rs.flashcards.store.bind(rs.flashcards);
+        vi.spyOn(rs.flashcards, "store").mockImplementationOnce(async (input, options) => {
+            const moved = await store(input, options);
+            // The cache knows the new id before the library receives a change event.
+            await store({ "@id": "two", frontText: "deux", backText: "2", group: folder });
+            return moved;
+        });
+
+        await expect(library.moveCards([first, second], "Target")).rejects.toThrow(/same id/);
+        await library.load();
+        expect(library.find("Target", first["@id"])?.frontText).toBe("one");
+        expect(library.find("Source", "two")?.frontText).toBe("two");
+        expect(library.find("Target", "two")?.frontText).toBe("deux");
+    });
+
     it("studies new cards in the settings' direction unless their group has its own", async () => {
         expect(library.directionFor("Czech")).toBe("forward");
         await library.setDirection("both");

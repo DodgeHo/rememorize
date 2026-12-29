@@ -20,7 +20,7 @@ import {
     SETTINGS_PATH,
     type Settings,
 } from "remotestorage-module-flashcards";
-import { countListed, folderListing, GROUP_METADATA, groupNameOf, readCards } from "./cache";
+import { countListed, folderListing, GROUP_METADATA, groupNameOf, listedCardIds, readCards } from "./cache";
 import { defaultQuietFrom } from "./reminders";
 import type { RSWithModules } from "./rs";
 import { dueItems, type Grade, isNew, type ReviewItem, rate, startedBefore, startedOn, stateOf } from "./scheduler";
@@ -683,24 +683,38 @@ export class Library {
 
     /**
      * Move cards to a group, each keeping its schedule. Cards already in it
-     * stay as they are. Nothing moves if one would overwrite another.
+     * stay as they are. Check the whole batch first, then stop if a new collision appears.
      */
     async moveCards(cards: Flashcard[], to: string): Promise<void> {
         this.#showArrived();
         const moving = cards.filter((c) => c.group !== to);
         // A card is stored under its id, so one with the same id in the other group would be overwritten.
-        // Cards still downloading are not in memory yet, but their ids are already in the folder listing.
-        const destFolder = this.#groupPaths.folders.get(to);
-        const pending =
-            destFolder === undefined ? new Set<string>() : new Set((await folderListing(this.#rs, destFolder)).pending);
-        const seen = new Set<string>();
+        // Cards still downloading, and cards that arrived but aren't shown yet, are missing from
+        // memory, but their ids are already in the folder listing.
+        const destOccupied = async (): Promise<Set<string>> => {
+            this.#showArrived();
+            const destFolder = this.#groupPaths.folders.get(to);
+            if (destFolder === undefined) return new Set();
+            return new Set(await listedCardIds(this.#rs, destFolder));
+        };
+        const refuse = (card: Flashcard) => {
+            throw new Error(`"${to}" already has a card with the same id as "${card.frontText}".`);
+        };
+        const occupied = await destOccupied();
+        this.#showArrived();
         for (const card of moving) {
-            if (this.find(to, card["@id"]) || pending.has(card["@id"]) || seen.has(card["@id"])) {
-                throw new Error(`"${to}" already has a card with the same id as "${card.frontText}".`);
-            }
-            seen.add(card["@id"]);
+            if (this.find(to, card["@id"]) || occupied.has(card["@id"])) refuse(card);
+            occupied.add(card["@id"]);
         }
-        for (const card of moving) await this.save({ ...card, group: to }, card.group);
+        for (const [index, card] of moving.entries()) {
+            // The first save follows the check immediately. Later ones may race a new listing.
+            if (index > 0) {
+                const latest = await destOccupied();
+                this.#showArrived();
+                if (this.find(to, card["@id"]) || latest.has(card["@id"])) refuse(card);
+            }
+            await this.save({ ...card, group: to }, card.group);
+        }
     }
 
     async remove(card: Flashcard): Promise<void> {
